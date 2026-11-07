@@ -1,27 +1,40 @@
 import cv2
+import os
+import threading
+
+# Deprioritize MSMF on Windows so OpenCV doesn't default to problematic MSMF grabber
+if os.name == 'nt':
+    os.environ.setdefault("OPENCV_VIDEOIO_PRIORITY_MSMF", "0")
+    try:
+        cv2.setLogLevel(0)
+    except Exception:
+        pass
 
 class CameraManager:
     def __init__(self):
-        pass
+        self._lock = threading.Lock()
 
     def get_available_webcams(self):
         """
         Detects and returns a list of available webcam indices.
+        Uses DirectShow on Windows to avoid MSMF hangs and error -2147483638.
         """
         available_cameras = []
-        # Try up to 10 cameras (a common range to check)
-        # This loop attempts to open a VideoCapture object for each index
-        # If successful, it's considered available.
-        for i in range(4): 
-            try:
-                cap = cv2.VideoCapture(i)
-                if cap.isOpened():
-                    available_cameras.append(i)
-                    cap.release()
-                else:
-                    break 
-            except Exception:
-                break
+        with self._lock:
+            backend = cv2.CAP_DSHOW if os.name == 'nt' else cv2.CAP_ANY
+            for i in range(4): 
+                try:
+                    cap = cv2.VideoCapture(i, backend)
+                    if cap.isOpened():
+                        ret, frame = cap.read()
+                        if ret and frame is not None:
+                            available_cameras.append(i)
+                        cap.release()
+                    else:
+                        if i >= 2 and not available_cameras:
+                            break
+                except Exception:
+                    pass
         return available_cameras
 
     def open_video_source(self, source_type, source_path):
@@ -29,23 +42,43 @@ class CameraManager:
         Opens a video capture object based on source type and path.
         Returns the cv2.VideoCapture object or None if failed.
         """
-        cap = None
-        if source_type == "video":
-            if not source_path:
-                return None
-            cap = cv2.VideoCapture(source_path)
-        elif source_type == "webcam":
-            try:
-                # source_path is expected to be an integer for webcam index
-                cap = cv2.VideoCapture(int(source_path))
-            except ValueError:
-                return None # Invalid webcam index
-        elif source_type == "ipcam":
-            if not source_path:
-                return None
-            cap = cv2.VideoCapture(source_path)
+        with self._lock:
+            cap = None
+            if source_type == "video":
+                if not source_path:
+                    return None
+                cap = cv2.VideoCapture(source_path)
+            elif source_type == "webcam":
+                try:
+                    cam_idx = int(source_path)
+                except (ValueError, TypeError):
+                    return None
 
-        if cap and not cap.isOpened():
-            cap.release() # Release if opening failed
-            return None
-        return cap
+                # On Windows, DirectShow (CAP_DSHOW) avoids MSMF capture failure (-2147483638)
+                if os.name == 'nt':
+                    try:
+                        cap = cv2.VideoCapture(cam_idx, cv2.CAP_DSHOW)
+                        if not cap.isOpened():
+                            if cap:
+                                cap.release()
+                            cap = cv2.VideoCapture(cam_idx)
+                    except Exception:
+                        cap = cv2.VideoCapture(cam_idx)
+                else:
+                    cap = cv2.VideoCapture(cam_idx)
+
+                if cap and cap.isOpened():
+                    # Set buffer size to 1 for lowest latency real-time streaming
+                    try:
+                        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                    except Exception:
+                        pass
+            elif source_type == "ipcam":
+                if not source_path:
+                    return None
+                cap = cv2.VideoCapture(source_path)
+
+            if cap and not cap.isOpened():
+                cap.release()
+                return None
+            return cap

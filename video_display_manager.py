@@ -54,12 +54,11 @@ class VideoDisplayManager:
             if logger: logger.warning("Attempted to show an empty or invalid frame.")
             return
 
-        # Get original frame dimensions if not already set
-        if self.original_frame_height is None or self.original_frame_width is None:
-            self.original_frame_height, self.original_frame_width, _ = frame.shape
-            if logger: logger.info(f"Original frame dimensions detected: {self.original_frame_width}x{self.original_frame_height}")
-
         h_orig, w_orig, _ = frame.shape
+        if self.original_frame_height != h_orig or self.original_frame_width != w_orig:
+            self.original_frame_height = h_orig
+            self.original_frame_width = w_orig
+            if logger: logger.info(f"Frame dimensions updated: {self.original_frame_width}x{self.original_frame_height}")
 
         # Draw line and points for visual feedback during drawing/processing
         if line_coords and len(line_coords) >= 1 and self.original_frame_width and self.original_frame_height:

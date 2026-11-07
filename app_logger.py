@@ -22,7 +22,7 @@ class AppLogger:
         # Only add handlers if none exist yet (prevents duplication on re-init)
         if not logger.handlers:
             # File Handler
-            file_handler = logging.FileHandler(log_file_path)
+            file_handler = logging.FileHandler(log_file_path, encoding='utf-8')
             file_formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
             file_handler.setFormatter(file_formatter)
             logger.addHandler(file_handler)
@@ -35,14 +35,25 @@ class AppLogger:
 
         return logger
 
+    def _flush(self):
+        for h in self.logger.handlers:
+            try:
+                h.flush()
+            except Exception:
+                pass
+
     def info(self, message):
         self.logger.info(message)
+        self._flush()
 
     def warning(self, message):
         self.logger.warning(message)
+        self._flush()
 
     def error(self, message):
         self.logger.error(message)
+        self._flush()
 
     def debug(self, message):
         self.logger.debug(message)
+        self._flush()

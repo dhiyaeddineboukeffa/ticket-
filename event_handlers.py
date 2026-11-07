@@ -192,14 +192,7 @@ class EventHandlers:
             self.app.logger.info(f"Line start point set: {scaled_point}")
             self.app.update_status("Drawing line: Click Point 2.")
             # Show the frame with the first point immediately
-            if self.app.cap:
-                current_pos = int(self.app.cap.get(cv2.CAP_PROP_POS_FRAMES))
-                self.app.cap.set(cv2.CAP_PROP_POS_FRAMES, current_pos)
-                ret, frame = self.app.cap.read()
-                if ret:
-                    self.app.video_display_manager.show_frame(frame, self.app.line_coords, self.app.processor, self.app.logger)
-                else:
-                    self.app.logger.error("Failed to reread frame to draw first line point.")
+            self.app.refresh_preview()
 
         elif len(self.app.line_coords) == 1:
             self.app.line_coords.append(scaled_point)
@@ -211,14 +204,7 @@ class EventHandlers:
             self.app.widgets['instruction_label'].config(text="Line set! You can now start the analysis.")
             self.app.processor.set_line_and_direction(self.app.line_coords)
             # Show the frame with the full line immediately
-            if self.app.cap:
-                current_pos = int(self.app.cap.get(cv2.CAP_PROP_POS_FRAMES))
-                self.app.cap.set(cv2.CAP_PROP_POS_FRAMES, current_pos)
-                ret, frame = self.app.cap.read()
-                if ret:
-                    self.app.video_display_manager.show_frame(frame, self.app.line_coords, self.app.processor, self.app.logger)
-                else:
-                    self.app.logger.error("Failed to reread frame to draw full line.")
+            self.app.refresh_preview()
             self.app.logger.info(f"Line end point set: {scaled_point}. Line coords: {self.app.line_coords}")
             self.app.update_status("Counting line set. Ready to analyze.")
             self.app.settings_manager.update_setting("line_coords", self.app.line_coords) # Save line coords
