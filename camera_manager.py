@@ -16,10 +16,28 @@ class CameraManager:
 
     def get_available_webcams(self):
         """
-        Detects and returns a list of available webcam indices.
-        Uses DirectShow on Windows to avoid MSMF hangs and error -2147483638.
+        Detects and returns a list of available webcam devices.
+        Returns a list of dicts: [{'index': 0, 'name': 'USB HD Webcam', 'label': '0: USB HD Webcam'}, ...]
+        Uses pygrabber FilterGraph on Windows for instant, non-blocking DirectShow device naming.
         """
-        available_cameras = []
+        devices = []
+        if os.name == 'nt':
+            try:
+                from pygrabber.dshow_graph import FilterGraph
+                graph = FilterGraph()
+                names = graph.get_input_devices()
+                for idx, name in enumerate(names):
+                    devices.append({
+                        'index': idx,
+                        'name': name,
+                        'label': f"{idx}: {name}"
+                    })
+                if devices:
+                    return devices
+            except Exception:
+                pass
+
+        # Fallback device discovery
         with self._lock:
             backend = cv2.CAP_DSHOW if os.name == 'nt' else cv2.CAP_ANY
             for i in range(4): 
@@ -28,14 +46,18 @@ class CameraManager:
                     if cap.isOpened():
                         ret, frame = cap.read()
                         if ret and frame is not None:
-                            available_cameras.append(i)
+                            devices.append({
+                                'index': i,
+                                'name': f"Camera {i}",
+                                'label': f"{i}: Camera {i}"
+                            })
                         cap.release()
                     else:
-                        if i >= 2 and not available_cameras:
+                        if i >= 2 and not devices:
                             break
                 except Exception:
                     pass
-        return available_cameras
+        return devices
 
     def open_video_source(self, source_type, source_path):
         """
@@ -50,7 +72,10 @@ class CameraManager:
                 cap = cv2.VideoCapture(source_path)
             elif source_type == "webcam":
                 try:
-                    cam_idx = int(source_path)
+                    if isinstance(source_path, str) and ":" in source_path:
+                        cam_idx = int(source_path.split(":")[0].strip())
+                    else:
+                        cam_idx = int(source_path)
                 except (ValueError, TypeError):
                     return None
 
@@ -73,6 +98,9 @@ class CameraManager:
                         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                     except Exception:
                         pass
+                    # Flush uninitialized hardware/driver buffer frames (DirectShow Frame 0 static artifact)
+                    for _ in range(5):
+                        cap.read()
             elif source_type == "ipcam":
                 if not source_path:
                     return None

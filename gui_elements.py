@@ -97,9 +97,18 @@ def build_left_control_panel(parent_frame, video_source_var, video_path_var,
         value="webcam", command=callbacks['on_source_change']
     ).pack(anchor='w', padx=8, pady=(4, 2))
 
-    widgets['webcam_dropdown'] = ttk.Combobox(source_frame, textvariable=webcam_index_var, state='readonly', width=14)
-    widgets['webcam_dropdown'].pack(fill='x', padx=8, pady=(2, 4))
+    cam_row = ttk.Frame(source_frame)
+    cam_row.pack(fill='x', padx=8, pady=(2, 4))
+    widgets['webcam_dropdown'] = ttk.Combobox(cam_row, textvariable=webcam_index_var, state='readonly')
+    widgets['webcam_dropdown'].pack(side='left', fill='x', expand=True, padx=(0, 4))
     widgets['webcam_dropdown'].bind("<<ComboboxSelected>>", callbacks['on_webcam_selected'])
+
+    widgets['refresh_cam_btn'] = ttk.Button(
+        cam_row, text="🔄", width=3,
+        command=callbacks.get('refresh_webcam', lambda: None),
+        style="Secondary.TButton"
+    )
+    widgets['refresh_cam_btn'].pack(side='right')
 
     # IP Camera Radio + URL Entry
     ttk.Radiobutton(

@@ -1,12 +1,12 @@
 {
     "line_coords": [
         [
-            268,
-            29
+            344,
+            186
         ],
         [
-            270,
-            423
+            361,
+            373
         ]
     ],
     "direction_swapped": true,
@@ -14,7 +14,7 @@
     "video_source_type": "webcam",
     "video_path": "background video - people - walking -.mp4",
     "ip_url": "",
-    "webcam_index": 0,
+    "webcam_index": 1,
     "conf_threshold": 0.45,
     "model_name": "yolov8n.pt",
     "tracker_type": "bytetrack.yaml"

@@ -38,7 +38,7 @@ class PeopleCounterApp:
         self.video_source_var = tk.StringVar()
         self.video_path_var = tk.StringVar()
         self.ip_url_var = tk.StringVar()
-        self.webcam_index_var = tk.IntVar(value=0)
+        self.webcam_index_var = tk.StringVar(value="0")
         self.api_endpoint_var = tk.StringVar() 
         self.conf_var = tk.DoubleVar(value=0.45)
         self.model_var = tk.StringVar(value="yolov8n.pt")
@@ -165,6 +165,7 @@ class PeopleCounterApp:
             'on_source_change': self.event_handlers.on_source_change,
             'select_file': self.event_handlers.select_file,
             'on_webcam_selected': self.event_handlers.on_webcam_selected,
+            'refresh_webcam': self.event_handlers.refresh_webcam,
             'start_drawing': self.event_handlers.start_drawing,
             'cancel_drawing': self.event_handlers.cancel_drawing,
             'clear_line': self.event_handlers.clear_line,
@@ -236,7 +237,8 @@ class PeopleCounterApp:
         self.video_source_var.set(settings.get("video_source_type", "video"))
         self.video_path_var.set(settings.get("video_path", ""))
         self.ip_url_var.set(settings.get("ip_url", ""))
-        self.webcam_index_var.set(settings.get("webcam_index", 0))
+        saved_cam = settings.get("webcam_index", 0)
+        self.webcam_index_var.set(str(saved_cam))
 
         # Apply line settings
         self.line_coords = settings.get("line_coords", [])
@@ -271,6 +273,16 @@ class PeopleCounterApp:
         self.logger.info("Settings loaded.")
         self.update_status("Settings loaded.")
 
+    def get_selected_webcam_index(self):
+        """Extracts integer webcam index from webcam_index_var."""
+        val = str(self.webcam_index_var.get())
+        try:
+            if ":" in val:
+                return int(val.split(":")[0].strip())
+            return int(val)
+        except (ValueError, TypeError):
+            return 0
+
     def update_webcam_list(self):
         """Starts asynchronous detection of webcams to prevent UI freeze on startup."""
         self.logger.info("Detecting webcams...")
@@ -294,17 +306,21 @@ class PeopleCounterApp:
         """Applies detected webcams to the dropdown widget on the main thread."""
         if not available_cams:
             self.widgets['webcam_dropdown']['values'] = ["No cameras found"]
-            self.webcam_index_var.set("N/A")
+            self.webcam_index_var.set("No cameras found")
             self.widgets['webcam_dropdown'].config(state='disabled')
             self.logger.warning("No webcams detected.")
             self.update_status("No webcams detected.", is_error=True)
         else:
-            self.widgets['webcam_dropdown']['values'] = available_cams
-            if self.webcam_index_var.get() not in available_cams:
-                self.webcam_index_var.set(available_cams[0])
+            labels = [cam['label'] if isinstance(cam, dict) else f"{cam}: Camera {cam}" for cam in available_cams]
+            self.widgets['webcam_dropdown']['values'] = labels
+            
+            # Match currently saved index with available labels
+            current_idx = self.get_selected_webcam_index()
+            matched_label = next((lbl for lbl in labels if lbl.startswith(f"{current_idx}:")), labels[0])
+            self.webcam_index_var.set(matched_label)
             self.widgets['webcam_dropdown'].config(state='readonly')
-            self.logger.info(f"Detected webcams: {available_cams}")
-            self.update_status(f"Detected webcams: {available_cams}")
+            self.logger.info(f"Detected webcams: {labels}")
+            self.update_status(f"Detected {len(labels)} webcam(s).")
 
     def load_first_frame(self):
         """
@@ -325,7 +341,7 @@ class PeopleCounterApp:
         if source_type == "video":
             source_path = self.video_path_var.get()
         elif source_type == "webcam":
-            source_path = self.webcam_index_var.get()
+            source_path = str(self.get_selected_webcam_index())
         elif source_type == "ipcam":
             source_path = self.ip_url_var.get()
 
@@ -335,7 +351,27 @@ class PeopleCounterApp:
             if ret:
                 self.last_preview_frame = frame.copy()
                 self.video_display_manager.set_original_frame_dimensions(frame.shape[1], frame.shape[0])
-                self.video_display_manager.show_frame(frame, self.line_coords, self.processor, self.logger)
+
+                # Check if camera frame is pitch black (physical privacy shutter closed or sensor disabled)
+                if source_type == "webcam" and frame.max() == 0:
+                    display_frame = frame.copy()
+                    h, w = display_frame.shape[:2]
+                    cv2.putText(
+                        display_frame,
+                        "[ Camera Connected - Privacy Shutter Closed? ]",
+                        (max(20, w // 2 - 250), h // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (56, 189, 248), 2, cv2.LINE_AA
+                    )
+                    cv2.putText(
+                        display_frame,
+                        "Check laptop webcam physical slider or Fn camera key",
+                        (max(20, w // 2 - 230), h // 2 + 35),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (148, 163, 184), 1, cv2.LINE_AA
+                    )
+                    self.video_display_manager.show_frame(display_frame, self.line_coords, self.processor, self.logger)
+                    self.update_status("Webcam active. Sensor is dark - check privacy slider or Fn key.")
+                else:
+                    self.video_display_manager.show_frame(frame, self.line_coords, self.processor, self.logger)
 
                 # If it's a video file, set up playback controls
                 if source_type == "video":
@@ -379,7 +415,23 @@ class PeopleCounterApp:
         """Redraws the counting line and badges on the preview frame without querying hardware."""
         if not self.running and self.video_display_manager is not None:
             if self.last_preview_frame is not None:
-                self.video_display_manager.show_frame(self.last_preview_frame.copy(), self.line_coords, self.processor, self.logger)
+                source_type = self.video_source_var.get()
+                frame_to_show = self.last_preview_frame.copy()
+                if source_type == "webcam" and frame_to_show.max() == 0:
+                    h, w = frame_to_show.shape[:2]
+                    cv2.putText(
+                        frame_to_show,
+                        "[ Camera Connected - Privacy Shutter Closed? ]",
+                        (max(20, w // 2 - 250), h // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (56, 189, 248), 2, cv2.LINE_AA
+                    )
+                    cv2.putText(
+                        frame_to_show,
+                        "Check laptop webcam physical slider or Fn camera key",
+                        (max(20, w // 2 - 230), h // 2 + 35),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (148, 163, 184), 1, cv2.LINE_AA
+                    )
+                self.video_display_manager.show_frame(frame_to_show, self.line_coords, self.processor, self.logger)
             elif self.cap:
                 self.load_first_frame()
 
@@ -415,7 +467,7 @@ class PeopleCounterApp:
             current_source_path = self.video_path_var.get()
             self.video_playback_controls.release() # Release any preview cap
         elif current_source_type == "webcam":
-            current_source_path = self.webcam_index_var.get()
+            current_source_path = str(self.get_selected_webcam_index())
         elif current_source_type == "ipcam":
             current_source_path = self.ip_url_var.get()
 
@@ -462,7 +514,7 @@ class PeopleCounterApp:
         if current_source_type == "video":
             self.settings_manager.update_setting("video_path", self.video_path_var.get())
         elif current_source_type == "webcam":
-            self.settings_manager.update_setting("webcam_index", self.webcam_index_var.get())
+            self.settings_manager.update_setting("webcam_index", self.get_selected_webcam_index())
         elif current_source_type == "ipcam":
             self.settings_manager.update_setting("ip_url", self.ip_url_var.get())
 
@@ -560,6 +612,14 @@ class PeopleCounterApp:
                 consecutive_failures = 0
 
             frame, in_c, out_c, people_in_frame = self.processor.process_frame(frame)
+            if source_type == "webcam" and frame.max() == 0:
+                h, w = frame.shape[:2]
+                cv2.putText(
+                    frame,
+                    "[ Camera Sensor Dark - Open Lens Shutter ]",
+                    (max(20, w // 2 - 220), h // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (56, 189, 248), 2, cv2.LINE_AA
+                )
             if not self._ui_update_pending:
                 self._ui_update_pending = True
                 self._safe_after(lambda f=frame, i=in_c, o=out_c, p=people_in_frame: self._update_ui_frame(f, i, o, p))

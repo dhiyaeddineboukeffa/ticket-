@@ -25,6 +25,8 @@ class EventHandlers:
         self.app.widgets['file_button'].configure(state='normal' if source == "video" else 'disabled')
         self.app.widgets['ip_entry'].configure(state='normal' if source == "ipcam" else 'disabled')
         self.app.widgets['webcam_dropdown'].configure(state='readonly' if source == "webcam" else 'disabled')
+        if 'refresh_cam_btn' in self.app.widgets:
+            self.app.widgets['refresh_cam_btn'].configure(state='normal' if source == "webcam" else 'disabled')
 
         # Control playback controls frame visibility with grid
         if 'playback_controls_frame' in self.app.widgets:
@@ -63,7 +65,14 @@ class EventHandlers:
 
     def on_webcam_selected(self, event=None):
         """Handles webcam selection from the dropdown."""
-        # When a webcam is selected, attempt to load its first frame if not running
+        selected_idx = self.app.get_selected_webcam_index()
+        self.app.settings_manager.update_setting("webcam_index", selected_idx)
+        if not self.app.running and self.app.video_source_var.get() == "webcam":
+            self.app.load_first_frame()
+
+    def refresh_webcam(self):
+        """Re-scans available webcams and refreshes the preview."""
+        self.app.update_webcam_list()
         if not self.app.running and self.app.video_source_var.get() == "webcam":
             self.app.load_first_frame()
 
