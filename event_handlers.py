@@ -251,21 +251,18 @@ class EventHandlers:
             self.app.widgets['api_test_status'].config(text="● Testing connection...", foreground="#38BDF8")
 
         def _test():
-            import urllib.request
+            import requests
             import time
             try:
                 t0 = time.perf_counter()
-                req = urllib.request.Request(url, headers={'User-Agent': 'PeopleCounter/2.0'}, method='HEAD')
-                try:
-                    with urllib.request.urlopen(req, timeout=5) as resp:
-                        latency = int((time.perf_counter() - t0) * 1000)
-                        status_code = resp.status
-                except urllib.error.HTTPError as e:
-                    latency = int((time.perf_counter() - t0) * 1000)
-                    status_code = e.code
-
-                msg = f"● Connected ({status_code}) - {latency}ms"
-                color = "#10B981"
+                resp = requests.get(url, headers={'User-Agent': 'PeopleCounter/2.0'}, timeout=10)
+                latency = int((time.perf_counter() - t0) * 1000)
+                if resp.status_code < 400:
+                    msg = f"● Connected ({resp.status_code}) - {latency}ms"
+                    color = "#10B981"
+                else:
+                    msg = f"● Reached ({resp.status_code}) - {latency}ms"
+                    color = "#F59E0B"
             except Exception as ex:
                 msg = f"✕ Failed: {type(ex).__name__}"
                 color = "#EF4444"
@@ -273,7 +270,7 @@ class EventHandlers:
             def _update():
                 if 'api_test_status' in self.app.widgets:
                     self.app.widgets['api_test_status'].config(text=msg, foreground=color)
-            self.app.root.after(0, _update)
+            self.app._safe_after(_update)
 
         import threading
         threading.Thread(target=_test, daemon=True).start()

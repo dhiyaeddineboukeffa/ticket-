@@ -55,6 +55,7 @@ class PeopleCounterApp:
 
         self.log_data = [] # Data collected for API export
         self._log_lock = threading.Lock()
+        self._send_lock = threading.Lock()
         self._ui_update_pending = False
         self.start_time = None
         self.video_thread = None
@@ -572,6 +573,8 @@ class PeopleCounterApp:
 
         log_interval = 1.0
         last_log_time = time.time()
+        sync_interval = 3.0
+        last_sync_time = time.time()
         consecutive_failures = 0
         max_failures = 30 if source_type != "video" else 1
 
@@ -636,6 +639,19 @@ class PeopleCounterApp:
                     })
                 last_log_time = time.time()
                 self.logger.debug(f"Logged data: createdAt={timestamp_iso}, IN={in_c}, OUT={out_c}, InFrame={people_in_frame}")
+
+            # Stream live updates to API periodically while tracking
+            if time.time() - last_sync_time >= sync_interval:
+                with self._log_lock:
+                    if self.log_data:
+                        live_batch = list(self.log_data)
+                        self.log_data.clear()
+                    else:
+                        live_batch = []
+                if live_batch:
+                    api_url = getattr(self, 'active_api_url', '').strip()
+                    threading.Thread(target=self._send_data_async, args=(live_batch, api_url), daemon=True).start()
+                last_sync_time = time.time()
 
         if self.running:
             self._safe_after(self.stop_processing_logic)
@@ -706,26 +722,27 @@ class PeopleCounterApp:
         self.logger.info(f"Attempting to send {len(payload)} data points to API: {api_url}")
         self._safe_after(lambda: self.update_status("Sending data to API...", is_error=False))
 
-        # First flush any pending offline logs
-        pending = self.offline_manager.get_pending_payloads()
-        for rec_id, old_batch in pending:
-            try:
-                res = requests.post(api_url, json=old_batch, headers=headers, timeout=5)
-                if res.status_code < 400:
-                    self.offline_manager.remove_payload(rec_id)
-            except Exception:
-                break
+        with self._send_lock:
+            # First flush any pending offline logs
+            pending = self.offline_manager.get_pending_payloads()
+            for rec_id, old_batch in pending:
+                try:
+                    res = requests.post(api_url, json=old_batch, headers=headers, timeout=5)
+                    if res.status_code < 400:
+                        self.offline_manager.remove_payload(rec_id)
+                except Exception:
+                    break
 
-        try:
-            response = requests.post(api_url, json=payload, headers=headers, timeout=10)
-            response.raise_for_status()
-            self.logger.info(f"Data successfully sent to API. Status Code: {response.status_code}")
-            self._safe_after(lambda: self.update_status("Data sent to API successfully!", is_error=False))
-        except Exception as e:
-            self.logger.warning(f"API request failed ({e}). Caching to offline SQLite database.")
-            self.offline_manager.save_pending_payload(payload)
-            pending_count = self.offline_manager.get_pending_count()
-            self._safe_after(lambda: self.update_status(f"Saved to offline cache ({pending_count} batches queued).", is_error=True))
+            try:
+                response = requests.post(api_url, json=payload, headers=headers, timeout=10)
+                response.raise_for_status()
+                self.logger.info(f"Data successfully sent to API. Status Code: {response.status_code}")
+                self._safe_after(lambda: self.update_status("Data sent to API successfully!", is_error=False))
+            except Exception as e:
+                self.logger.warning(f"API request failed ({e}). Caching to offline SQLite database.")
+                self.offline_manager.save_pending_payload(payload)
+                pending_count = self.offline_manager.get_pending_count()
+                self._safe_after(lambda: self.update_status(f"Saved to offline cache ({pending_count} batches queued).", is_error=True))
 
     def _flush_offline_cache(self):
         """Flushes queued offline records to the API server."""
@@ -733,14 +750,15 @@ class PeopleCounterApp:
         if not api_url:
             return
         headers = {'Content-Type': 'application/json'}
-        pending = self.offline_manager.get_pending_payloads()
-        for rec_id, old_batch in pending:
-            try:
-                res = requests.post(api_url, json=old_batch, headers=headers, timeout=5)
-                if res.status_code < 400:
-                    self.offline_manager.remove_payload(rec_id)
-            except Exception:
-                break
+        with self._send_lock:
+            pending = self.offline_manager.get_pending_payloads()
+            for rec_id, old_batch in pending:
+                try:
+                    res = requests.post(api_url, json=old_batch, headers=headers, timeout=5)
+                    if res.status_code < 400:
+                        self.offline_manager.remove_payload(rec_id)
+                except Exception:
+                    break
 
     def send_data_to_api(self):
         """Sends collected session data to the specified API endpoint."""

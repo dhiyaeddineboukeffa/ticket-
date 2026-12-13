@@ -1,20 +1,20 @@
 {
     "line_coords": [
         [
-            344,
-            186
+            151,
+            71
         ],
         [
-            361,
-            373
+            165,
+            453
         ]
     ],
-    "direction_swapped": true,
-    "api_endpoint": "https://tramcreditalgeria.up.railway.app/api/transaction/Passenger",
+    "direction_swapped": false,
+    "api_endpoint": "https://ticket-website-client.vercel.app/api/transaction/Passenger",
     "video_source_type": "webcam",
     "video_path": "background video - people - walking -.mp4",
     "ip_url": "",
-    "webcam_index": 1,
+    "webcam_index": 0,
     "conf_threshold": 0.45,
     "model_name": "yolov8n.pt",
     "tracker_type": "bytetrack.yaml"
