@@ -2,8 +2,13 @@ import logging
 from datetime import datetime
 import os
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
 class AppLogger:
     def __init__(self, log_dir="app_logs", log_file_prefix="app_log_", log_level=logging.INFO):
+        if not os.path.isabs(log_dir) and not os.path.dirname(log_dir):
+            log_dir = os.path.join(BASE_DIR, log_dir)
         self.log_dir = log_dir
         self.log_file_prefix = log_file_prefix
         self.log_level = log_level

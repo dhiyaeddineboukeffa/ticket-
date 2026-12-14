@@ -1,11 +1,17 @@
 import json
 import os
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
 class SettingsManager:
     def __init__(self, settings_file="settings.json"):
+        if not os.path.isabs(settings_file) and not os.path.dirname(settings_file):
+            settings_file = os.path.join(BASE_DIR, settings_file)
         self.settings_file = settings_file
         self.default_settings = {
             "line_coords": [],
+            "line_frame_size": [],
             "direction_swapped": False,
             "api_endpoint": "https://tramcreditalgeria.up.railway.app/api/transaction/Passenger", # Added API endpoint
             "video_source_type": "video", 
@@ -14,7 +20,7 @@ class SettingsManager:
             "webcam_index": 0,
             "conf_threshold": 0.45,
             "model_name": "yolov8n.pt",
-            "tracker_type": "bytetrack.yaml"
+            "tracker_type": "bytetrack_people.yaml"
         }
         self.settings = self.default_settings.copy() # Initialize with defaults
 
@@ -51,7 +57,8 @@ class SettingsManager:
             return self.settings.get(key, default)
         return self.settings.get(key, self.default_settings.get(key))
 
-    def update_setting(self, key, value):
-        """Updates a specific setting and persists to disk immediately."""
+    def update_setting(self, key, value, save=True):
+        """Updates a specific setting and optionally persists to disk immediately."""
         self.settings[key] = value
-        self.save_settings(self.settings)
+        if save:
+            self.save_settings(self.settings)

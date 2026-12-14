@@ -1,6 +1,7 @@
 import cv2
 import os
 import threading
+import time
 
 # Deprioritize MSMF on Windows so OpenCV doesn't default to problematic MSMF grabber
 if os.name == 'nt':
@@ -22,20 +23,34 @@ class CameraManager:
         """
         devices = []
         if os.name == 'nt':
-            try:
-                from pygrabber.dshow_graph import FilterGraph
-                graph = FilterGraph()
-                names = graph.get_input_devices()
-                for idx, name in enumerate(names):
-                    devices.append({
-                        'index': idx,
-                        'name': name,
-                        'label': f"{idx}: {name}"
-                    })
-                if devices:
-                    return devices
-            except Exception:
-                pass
+            with self._lock:
+                co_init = False
+                graph = None
+                try:
+                    import comtypes
+                    from pygrabber.dshow_graph import FilterGraph
+                    comtypes.CoInitialize()
+                    co_init = True
+                    graph = FilterGraph()
+                    names = graph.get_input_devices()
+                    for idx, name in enumerate(names):
+                        devices.append({
+                            'index': idx,
+                            'name': name,
+                            'label': f"{idx}: {name}"
+                        })
+                    if devices:
+                        return devices
+                except Exception:
+                    pass
+                finally:
+                    if graph is not None:
+                        del graph
+                    if co_init:
+                        try:
+                            comtypes.CoUninitialize()
+                        except Exception:
+                            pass
 
         # Fallback device discovery
         with self._lock:
@@ -110,3 +125,106 @@ class CameraManager:
                 cap.release()
                 return None
             return cap
+
+
+class LatestFrameGrabber:
+    """
+    Continuously reads live camera/RTSP frames on a dedicated thread and retains only
+    the latest frame so AI inference never falls behind buffered frames.
+    Automatically attempts reconnect with exponential backoff on stream drops.
+    """
+
+    def __init__(self, cap, open_fn=None, on_status=None, reconnect_after_failures=10):
+        self.cap = cap
+        self.open_fn = open_fn
+        self.on_status = on_status
+        self.reconnect_after_failures = reconnect_after_failures
+
+        self._cond = threading.Condition()
+        self._running = False
+        self._thread = None
+        self._latest_frame = None
+        self._seq = 0
+        self._failed_permanently = False
+
+    def start(self):
+        if self._running:
+            return
+        self._running = True
+        self._thread = threading.Thread(target=self._reader_loop, daemon=True)
+        self._thread.start()
+
+    def _reader_loop(self):
+        consecutive_failures = 0
+        backoff = 0.5
+        while self._running:
+            cap = self.cap
+            if cap is not None and cap.isOpened():
+                ret, frame = cap.read()
+                if ret and frame is not None:
+                    consecutive_failures = 0
+                    backoff = 0.5
+                    with self._cond:
+                        self._latest_frame = frame
+                        self._seq += 1
+                        self._cond.notify_all()
+                    continue
+
+            consecutive_failures += 1
+            if consecutive_failures < self.reconnect_after_failures:
+                time.sleep(0.02)
+                continue
+
+            if callable(self.open_fn):
+                if callable(self.on_status):
+                    self.on_status("Stream interrupted. Reconnecting...", True)
+                if self.cap is not None:
+                    try:
+                        self.cap.release()
+                    except Exception:
+                        pass
+                    self.cap = None
+                time.sleep(backoff)
+                if not self._running:
+                    break
+                try:
+                    new_cap = self.open_fn()
+                except Exception:
+                    new_cap = None
+                if new_cap is not None and new_cap.isOpened():
+                    self.cap = new_cap
+                    consecutive_failures = 0
+                    backoff = 0.5
+                    if callable(self.on_status):
+                        self.on_status("Stream reconnected.", False)
+                    continue
+                backoff = min(backoff * 2.0, 5.0)
+            else:
+                with self._cond:
+                    self._failed_permanently = True
+                    self._cond.notify_all()
+                break
+
+    def read_latest(self, last_seq, timeout=0.5):
+        """Waits for a frame newer than last_seq; returns (ok, frame, seq, fatal)."""
+        with self._cond:
+            if self._seq == last_seq and not self._failed_permanently and self._running:
+                self._cond.wait(timeout=timeout)
+            if self._failed_permanently:
+                return False, None, self._seq, True
+            if self._seq == last_seq or self._latest_frame is None:
+                return False, None, last_seq, False
+            return True, self._latest_frame.copy(), self._seq, False
+
+    def stop(self):
+        self._running = False
+        with self._cond:
+            self._cond.notify_all()
+        if self._thread and threading.current_thread() != self._thread:
+            self._thread.join(timeout=1.5)
+        if self.cap is not None:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+            self.cap = None

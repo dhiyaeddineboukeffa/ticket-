@@ -7,7 +7,7 @@ import os
 import requests 
 
 # Import refactored modules
-from camera_manager import CameraManager
+from camera_manager import CameraManager, LatestFrameGrabber
 from video_playback_controls import VideoPlaybackControls
 from app_logger import AppLogger
 from settings_manager import SettingsManager
@@ -31,7 +31,7 @@ class PeopleCounterApp:
         self.logger = AppLogger()
         self.camera_manager = CameraManager()
         self.video_playback_controls = VideoPlaybackControls()
-        self.processor = VideoProcessor(model_path='yolov8n.pt', class_list_path='coco.txt', conf_threshold=0.45, tracker_type='bytetrack.yaml')
+        self.processor = VideoProcessor(model_path='yolov8n.pt', class_list_path='coco.txt', conf_threshold=0.45, tracker_type='bytetrack_people.yaml')
         self.offline_manager = OfflineManager()
 
         # --- State Variables (Tkinter StringVars for UI binding) ---
@@ -42,10 +42,11 @@ class PeopleCounterApp:
         self.api_endpoint_var = tk.StringVar() 
         self.conf_var = tk.DoubleVar(value=0.45)
         self.model_var = tk.StringVar(value="yolov8n.pt")
-        self.tracker_var = tk.StringVar(value="bytetrack.yaml") 
+        self.tracker_var = tk.StringVar(value="bytetrack_people.yaml") 
 
         # --- Application Internal State ---
         self.cap = None
+        self.frame_grabber = None
         self.running = False
         self.drawing_line = False
         self.line_coords = []
@@ -57,6 +58,12 @@ class PeopleCounterApp:
         self._log_lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._ui_update_pending = False
+        self._resize_after_id = None
+        self._initializing = False
+        self._active_send_thread = None
+        self._pending_flush_url = ""
+        self._last_logged_counts = None
+        self._last_logged_record = None
         self.start_time = None
         self.video_thread = None
 
@@ -76,17 +83,21 @@ class PeopleCounterApp:
         self._build_ui() # Build the UI layout
 
         # Now that self.widgets['video_label'] exists, initialize VideoDisplayManager properly
-        self.video_display_manager = VideoDisplayManager(self.widgets['video_label'])
-
-        # IMPORTANT: Re-bind the configure event now that video_display_manager is fully initialized
-        self.widgets['video_label'].bind("<Configure>", self.video_display_manager._on_video_label_configure)
-
+        self.video_display_manager = VideoDisplayManager(
+            self.widgets['video_label'],
+            on_resize=self._on_video_resized
+        )
 
         # --- Load Settings and Initial State ---
+        self._initializing = True
         self.load_initial_settings()
         self.conf_var.trace_add("write", self._on_conf_changed)
-        self.update_webcam_list()
         self.event_handlers.on_source_change()
+        self._initializing = False
+        if self.video_source_var.get() == "webcam":
+            self.update_webcam_list(on_complete=self._load_webcam_preview_if_idle)
+        else:
+            self.update_webcam_list()
 
     def _configure_styles(self):
         """Configures dark slate ttk styles for the modern operations console."""
@@ -140,7 +151,7 @@ class PeopleCounterApp:
         """Assembles the UI using components from gui_elements.py."""
         self.root.title("People Counter Pro v2.0 - AI Vision Analytics")
         self.root.bind("<Escape>", self.event_handlers.cancel_drawing)
-        self.root.bind("<space>", lambda e: self.event_handlers.toggle_playback())
+        self.root.bind("<space>", self._on_space_pressed)
 
         # Main notebook for tabs
         self.notebook = ttk.Notebook(self.root)
@@ -208,6 +219,27 @@ class PeopleCounterApp:
             self.conf_var, self.model_var, self.tracker_var, settings_callbacks
         ))
 
+    def _on_space_pressed(self, event=None):
+        """Toggles video playback on Spacebar only when focus is not inside text inputs."""
+        widget = event.widget if event else self.root.focus_get()
+        w_class = widget.winfo_class() if widget else ""
+        if w_class in ("TEntry", "Entry", "TCombobox", "Text"):
+            return
+        if self.video_source_var.get() == "video":
+            self.event_handlers.toggle_playback()
+            return "break"
+
+    def _on_video_resized(self):
+        """Debounces preview redraw when the video panel is resized while idle."""
+        if self.running or self.last_preview_frame is None:
+            return
+        if self._resize_after_id is not None:
+            try:
+                self.root.after_cancel(self._resize_after_id)
+            except Exception:
+                pass
+        self._resize_after_id = self._safe_after(self.refresh_preview, delay_ms=80)
+
     def _on_model_selected(self, event=None):
         selected_model = self.model_var.get()
         self.processor.reload_model(selected_model)
@@ -226,7 +258,7 @@ class PeopleCounterApp:
         try:
             val = float(self.conf_var.get())
             self.processor.set_confidence(val)
-            self.settings_manager.update_setting("conf_threshold", val)
+            self.settings_manager.update_setting("conf_threshold", val, save=False)
         except Exception:
             pass
 
@@ -260,7 +292,7 @@ class PeopleCounterApp:
         if model_name != self.processor.model_path:
             self.processor.reload_model(model_name)
 
-        tracker_name = settings.get("tracker_type", "bytetrack.yaml")
+        tracker_name = settings.get("tracker_type", "bytetrack_people.yaml")
         self.tracker_var.set(tracker_name)
         self.processor.set_tracker(tracker_name)
 
@@ -269,7 +301,7 @@ class PeopleCounterApp:
 
         if 'offline_count_lbl' in self.widgets:
             pending_count = self.offline_manager.get_pending_count()
-            self.widgets['offline_count_lbl'].config(text=f"{pending_count} records cached in SQLite")
+            self.widgets['offline_count_lbl'].config(text=f"{pending_count} cached batches in SQLite")
 
         self.logger.info("Settings loaded.")
         self.update_status("Settings loaded.")
@@ -284,26 +316,27 @@ class PeopleCounterApp:
         except (ValueError, TypeError):
             return 0
 
-    def update_webcam_list(self):
+    def update_webcam_list(self, on_complete=None):
         """Starts asynchronous detection of webcams to prevent UI freeze on startup."""
         self.logger.info("Detecting webcams...")
         self.update_status("Detecting webcams...")
-        threading.Thread(target=self._run_webcam_detection, daemon=True).start()
+        threading.Thread(target=self._run_webcam_detection, args=(on_complete,), daemon=True).start()
 
     def _safe_after(self, func, delay_ms=0):
         """Thread-safe UI scheduler guarding against closed windows and Tkinter thread errors."""
         try:
             if self.root and self.root.winfo_exists():
-                self.root.after(delay_ms, func)
+                return self.root.after(delay_ms, func)
         except Exception:
             pass
+        return None
 
-    def _run_webcam_detection(self):
+    def _run_webcam_detection(self, on_complete=None):
         """Runs webcam discovery in a background thread."""
         available_cams = self.camera_manager.get_available_webcams()
-        self._safe_after(lambda: self._apply_webcam_list(available_cams))
+        self._safe_after(lambda: self._apply_webcam_list(available_cams, on_complete))
 
-    def _apply_webcam_list(self, available_cams):
+    def _apply_webcam_list(self, available_cams, on_complete=None):
         """Applies detected webcams to the dropdown widget on the main thread."""
         if not available_cams:
             self.widgets['webcam_dropdown']['values'] = ["No cameras found"]
@@ -322,12 +355,45 @@ class PeopleCounterApp:
             self.widgets['webcam_dropdown'].config(state='readonly')
             self.logger.info(f"Detected webcams: {labels}")
             self.update_status(f"Detected {len(labels)} webcam(s).")
+        if callable(on_complete):
+            on_complete()
+
+    @staticmethod
+    def _resolve_video_path(path):
+        if path and not os.path.isabs(path) and not os.path.exists(path):
+            candidate = os.path.join(os.path.dirname(os.path.abspath(__file__)), path)
+            if os.path.exists(candidate):
+                return candidate
+        return path
+
+    def _sync_line_to_frame_size(self, frame_w, frame_h):
+        """Scales saved line_coords proportionally when switching between different frame resolutions."""
+        if not self.line_coords or len(self.line_coords) != 2 or frame_w <= 0 or frame_h <= 0:
+            return
+        saved_size = self.settings_manager.get_setting("line_frame_size", [])
+        if isinstance(saved_size, (list, tuple)) and len(saved_size) == 2:
+            sw, sh = saved_size
+            if sw > 0 and sh > 0 and (sw != frame_w or sh != frame_h):
+                self.line_coords = [
+                    [int(round(pt[0] * frame_w / sw)), int(round(pt[1] * frame_h / sh))]
+                    for pt in self.line_coords
+                ]
+                self.processor.set_line_and_direction(self.line_coords)
+                self.settings_manager.update_setting("line_coords", self.line_coords, save=False)
+        self.settings_manager.update_setting("line_frame_size", [frame_w, frame_h], save=False)
+
+    def _load_webcam_preview_if_idle(self):
+        """Loads webcam preview only if analysis is not running and source is still webcam."""
+        if not self.running and self.video_source_var.get() == "webcam":
+            self.load_first_frame()
 
     def load_first_frame(self):
         """
         Loads the first frame of the selected video source for preview and line drawing.
         If current cap is active, release it first.
         """
+        if self.running:
+            return
         self.update_status("Loading first frame for preview...")
         self.logger.info("Attempting to load first frame for preview.")
         if self.cap:
@@ -340,7 +406,7 @@ class PeopleCounterApp:
         source_type = self.video_source_var.get()
         source_path = ""
         if source_type == "video":
-            source_path = self.video_path_var.get()
+            source_path = self._resolve_video_path(self.video_path_var.get())
         elif source_type == "webcam":
             source_path = str(self.get_selected_webcam_index())
         elif source_type == "ipcam":
@@ -351,6 +417,7 @@ class PeopleCounterApp:
             ret, frame = self.cap.read()
             if ret:
                 self.last_preview_frame = frame.copy()
+                self._sync_line_to_frame_size(frame.shape[1], frame.shape[0])
                 self.video_display_manager.set_original_frame_dimensions(frame.shape[1], frame.shape[0])
 
                 # Check if camera frame is pitch black (physical privacy shutter closed or sensor disabled)
@@ -382,6 +449,7 @@ class PeopleCounterApp:
                     self.widgets['seek_slider'].set(0)
                     self.widgets['play_pause_btn'].config(text="Play", state='normal')
                     self.widgets['seek_slider'].config(state='normal')
+                    self.update_timecode_label()
                 else: # Disable playback controls for webcam/ipcam
                     self.video_playback_controls.release()
                     self.widgets['play_pause_btn'].config(text="Play", state='disabled')
@@ -448,6 +516,10 @@ class PeopleCounterApp:
 
         self.update_status("Opening video source...")
 
+        if self.frame_grabber:
+            self.frame_grabber.stop()
+            self.frame_grabber = None
+
         # Always release previous capture to prevent resource lock
         if self.cap:
             try:
@@ -465,7 +537,7 @@ class PeopleCounterApp:
         current_source_type = self.video_source_var.get()
         current_source_path = ""
         if current_source_type == "video":
-            current_source_path = self.video_path_var.get()
+            current_source_path = self._resolve_video_path(self.video_path_var.get())
             self.video_playback_controls.release() # Release any preview cap
         elif current_source_type == "webcam":
             current_source_path = str(self.get_selected_webcam_index())
@@ -480,27 +552,42 @@ class PeopleCounterApp:
             self.update_status(f"Failed to open video source: {current_source_path}", is_error=True)
             return
 
-        # Set video playback controls for processing if it's a video file
+        # Reset track history so reused IDs from earlier runs cannot trigger phantom crossings
+        self.processor.reset_tracking()
+
+        # Set video playback controls for processing if it's a video file; otherwise start non-blocking LatestFrameGrabber
         if current_source_type == "video":
             self.video_playback_controls.set_video_capture(self.cap)
             self.video_playback_controls.play()
             self.widgets['play_pause_btn'].config(text="Pause", state='normal')
             self.widgets['seek_slider'].config(state='normal')
             self.widgets['seek_slider'].config(to=self.video_playback_controls.get_total_frames())
+            self.update_timecode_label()
         else:
             self.video_playback_controls.release()
             self.widgets['play_pause_btn'].config(state='disabled')
             self.widgets['seek_slider'].config(state='disabled')
+            live_cap = self.cap
+            self.cap = None
+            self.frame_grabber = LatestFrameGrabber(
+                live_cap,
+                open_fn=lambda st=current_source_type, sp=current_source_path: self.camera_manager.open_video_source(st, sp),
+                on_status=lambda msg, err: self._safe_after(lambda m=msg, e=err: self.update_status(m, is_error=e)),
+            )
+            self.frame_grabber.start()
 
         self.running = True
         self.active_source_type = current_source_type
-        self.active_api_url = self.api_endpoint_var.get()
+        self.active_api_url = self.api_endpoint_var.get().strip()
         self.widgets['start_btn'].config(state='disabled')
         self.widgets['stop_btn'].config(state='normal')
         self.widgets['draw_line_btn'].config(state='disabled')
         self.widgets['switch_dir_btn'].config(state='disabled')
         self.start_time = datetime.now()
-        self.log_data.clear()
+        with self._log_lock:
+            self.log_data.clear()
+        self._last_logged_counts = (self.processor.counter_in, self.processor.counter_out)
+        self._last_logged_record = None
 
         self.logger.info(f"Started processing from {current_source_type} source: {current_source_path}")
         self.update_status("Processing started...")
@@ -519,12 +606,16 @@ class PeopleCounterApp:
         elif current_source_type == "ipcam":
             self.settings_manager.update_setting("ip_url", self.ip_url_var.get())
 
-    def stop_processing_logic(self):
+    def stop_processing_logic(self, reload_preview=True):
         """Contains the core logic to stop video processing."""
         if not self.running: return
         self.running = False
         self.logger.info("Stopping processing.")
         self.update_status("Stopping processing...")
+
+        if self.frame_grabber:
+            self.frame_grabber.stop()
+            self.frame_grabber = None
 
         if self.video_thread and threading.current_thread() != self.video_thread:
              self.video_thread.join(timeout=2.0)
@@ -548,13 +639,33 @@ class PeopleCounterApp:
             self.cap = None
         self.video_playback_controls.release()
 
+        # Record final counts if crossings occurred after the last logged snapshot
+        final_counts = (self.processor.counter_in, self.processor.counter_out)
         with self._log_lock:
+            if final_counts != self._last_logged_counts and (final_counts[0] > 0 or final_counts[1] > 0):
+                ts = datetime.now().isoformat(timespec='seconds')
+                rec = {
+                    'createdAt': ts,
+                    'in': final_counts[0],
+                    'out': final_counts[1],
+                    'inFrame': 0,
+                }
+                if (ts, final_counts[0], final_counts[1], 0) != self._last_logged_record:
+                    self.log_data.append(rec)
+                    self._last_logged_counts = final_counts
+                    self._last_logged_record = (ts, final_counts[0], final_counts[1], 0)
             data_to_send = list(self.log_data)
             self.log_data.clear()
 
-        api_url = self.api_endpoint_var.get()
+        api_url = self.api_endpoint_var.get().strip()
         if data_to_send:
-            threading.Thread(target=self._send_data_async, args=(data_to_send, api_url), daemon=True).start()
+            # Write-ahead persist synchronously so data survives immediate window close or crash
+            self.offline_manager.save_pending_payload(data_to_send)
+            self._refresh_offline_count_ui()
+            if api_url:
+                self._start_flush_thread(api_url)
+        elif api_url and self.offline_manager.get_pending_count() > 0:
+            self._start_flush_thread(api_url)
 
         # Reset in-frame occupancy on stop, but keep cumulative IN/OUT counts visible
         if 'in_frame_val' in self.widgets:
@@ -564,8 +675,8 @@ class PeopleCounterApp:
 
         self.update_status("Processing stopped. Ready.")
         self.logger.info("Processing stopped.")
-        # Reload preview frame so user still sees the video/webcam and counting line
-        self.root.after(100, self.load_first_frame)
+        if reload_preview:
+            self._safe_after(self.load_first_frame, delay_ms=100)
 
     def video_loop(self, source_type=None):
         if source_type is None:
@@ -575,10 +686,18 @@ class PeopleCounterApp:
         last_log_time = time.time()
         sync_interval = 3.0
         last_sync_time = time.time()
-        consecutive_failures = 0
-        max_failures = 30 if source_type != "video" else 1
+        last_frame_seq = 0
+
+        frame_interval = 0.0
+        if source_type == "video":
+            props = self.video_playback_controls.get_video_properties()
+            fps = props.get('fps', 30.0) or 30.0
+            if fps <= 0 or fps > 120:
+                fps = 30.0
+            frame_interval = 1.0 / fps
 
         while self.running:
+            loop_start = time.perf_counter()
             frame = None
             ret = False
 
@@ -596,52 +715,58 @@ class PeopleCounterApp:
                         progress_percent = (current_frame_pos / total_frames) * 100
                         self._safe_after(lambda p=progress_percent: self.widgets['progress_bar'].config(value=p, mode='determinate'))
                         self._safe_after(lambda v=current_frame_pos: self.widgets['seek_slider'].set(v))
-            else: # Webcam or IP Camera
-                if self.cap and self.cap.isOpened():
-                    ret, frame = self.cap.read()
-                else:
-                    ret, frame = False, None
-
-            if not ret:
-                consecutive_failures += 1
-                if consecutive_failures < max_failures:
-                    time.sleep(0.03) # Short retry delay for camera device
-                    continue
-                else:
+                if not ret:
                     self.logger.info("End of video stream or error reading frame. Stopping processing.")
                     self._safe_after(self.stop_processing_logic)
                     break
-            else:
-                consecutive_failures = 0
+            else: # Live Webcam or IP Camera via LatestFrameGrabber
+                grabber = self.frame_grabber
+                if grabber is None:
+                    break
+                ok, frame, new_seq, fatal = grabber.read_latest(last_frame_seq, timeout=0.5)
+                if fatal:
+                    self.logger.info("Live stream disconnected permanently. Stopping processing.")
+                    self._safe_after(self.stop_processing_logic)
+                    break
+                if not ok:
+                    continue
+                last_frame_seq = new_seq
+                ret = True
 
-            frame, in_c, out_c, people_in_frame = self.processor.process_frame(frame)
-            if source_type == "webcam" and frame.max() == 0:
-                h, w = frame.shape[:2]
-                cv2.putText(
-                    frame,
-                    "[ Camera Sensor Dark - Open Lens Shutter ]",
-                    (max(20, w // 2 - 220), h // 2),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (56, 189, 248), 2, cv2.LINE_AA
-                )
-            if not self._ui_update_pending:
+            should_render = not self._ui_update_pending
+            frame, in_c, out_c, people_in_frame = self.processor.process_frame(frame, draw_annotations=should_render)
+            if should_render:
+                if source_type == "webcam" and frame.max() == 0:
+                    h, w = frame.shape[:2]
+                    cv2.putText(
+                        frame,
+                        "[ Camera Sensor Dark - Open Lens Shutter ]",
+                        (max(20, w // 2 - 220), h // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (56, 189, 248), 2, cv2.LINE_AA
+                    )
                 self._ui_update_pending = True
                 self._safe_after(lambda f=frame, i=in_c, o=out_c, p=people_in_frame: self._update_ui_frame(f, i, o, p))
 
-            if time.time() - last_log_time >= log_interval:
-                # Store data in the new format for API
-                timestamp_iso = datetime.now().isoformat(timespec='seconds') # ISO format string
-                with self._log_lock:
-                    self.log_data.append({
-                        'createdAt': timestamp_iso, # Renamed from 'timestamp'
-                        'in': self.processor.counter_in,
-                        'out': self.processor.counter_out,
-                        'inFrame': self.processor.people_in_frame # Renamed from 'in_frame'
-                    })
-                last_log_time = time.time()
-                self.logger.debug(f"Logged data: createdAt={timestamp_iso}, IN={in_c}, OUT={out_c}, InFrame={people_in_frame}")
+            now = time.time()
+            counts_changed = (in_c, out_c) != self._last_logged_counts
+            if counts_changed or (now - last_log_time >= log_interval):
+                timestamp_iso = datetime.now().isoformat(timespec='seconds')
+                rec_sig = (timestamp_iso, in_c, out_c, people_in_frame)
+                if rec_sig != self._last_logged_record:
+                    with self._log_lock:
+                        self.log_data.append({
+                            'createdAt': timestamp_iso,
+                            'in': in_c,
+                            'out': out_c,
+                            'inFrame': people_in_frame
+                        })
+                    self._last_logged_record = rec_sig
+                    self.logger.debug(f"Logged data: createdAt={timestamp_iso}, IN={in_c}, OUT={out_c}, InFrame={people_in_frame}")
+                self._last_logged_counts = (in_c, out_c)
+                last_log_time = now
 
-            # Stream live updates to API periodically while tracking
-            if time.time() - last_sync_time >= sync_interval:
+            # Write-ahead persist & flush periodic updates to API while tracking
+            if now - last_sync_time >= sync_interval:
                 with self._log_lock:
                     if self.log_data:
                         live_batch = list(self.log_data)
@@ -649,22 +774,24 @@ class PeopleCounterApp:
                     else:
                         live_batch = []
                 if live_batch:
-                    api_url = getattr(self, 'active_api_url', '').strip()
-                    threading.Thread(target=self._send_data_async, args=(live_batch, api_url), daemon=True).start()
-                last_sync_time = time.time()
+                    self.offline_manager.save_pending_payload(live_batch)
+                    self._refresh_offline_count_ui()
+                api_url = getattr(self, 'active_api_url', '').strip()
+                if api_url and (live_batch or self.offline_manager.get_pending_count() > 0):
+                    self._start_flush_thread(api_url)
+                last_sync_time = now
+
+            if frame_interval > 0:
+                remaining = frame_interval - (time.perf_counter() - loop_start)
+                if remaining > 0.001:
+                    time.sleep(remaining)
 
         if self.running:
             self._safe_after(self.stop_processing_logic)
 
-    def _update_ui_frame(self, frame, in_c, out_c, people_in_frame):
-        """Updates live counts, performance stats, and renders video frame without queue flooding."""
-        self._update_live_counts(in_c, out_c, people_in_frame)
-        if hasattr(self.processor, 'last_fps') and 'perf_stats_var' in self.widgets:
-            dev_label = "GPU (CUDA)" if getattr(self.processor, 'device', '').startswith('cuda') else "CPU"
-            self.widgets['perf_stats_var'].set(f"FPS: {self.processor.last_fps:.1f}  |  {self.processor.last_latency_ms:.1f}ms  |  {dev_label}")
-
-        # Update playback timecode if video file
-        if self.video_source_var.get() == "video" and 'timecode_lbl' in self.widgets and self.video_playback_controls.cap:
+    def update_timecode_label(self):
+        """Updates the video timecode readout from current playback position."""
+        if 'timecode_lbl' in self.widgets and self.video_playback_controls.cap:
             try:
                 pos = self.video_playback_controls.get_current_frame_pos()
                 total = self.video_playback_controls.get_total_frames()
@@ -675,6 +802,20 @@ class PeopleCounterApp:
                 self.widgets['timecode_lbl'].config(text=f"{cur_sec//60:02d}:{cur_sec%60:02d} / {tot_sec//60:02d}:{tot_sec%60:02d}")
             except Exception:
                 pass
+
+    def _update_ui_frame(self, frame, in_c, out_c, people_in_frame):
+        """Updates live counts, performance stats, and renders video frame without queue flooding."""
+        if not self.running:
+            self._ui_update_pending = False
+            return
+        self._update_live_counts(in_c, out_c, people_in_frame)
+        if hasattr(self.processor, 'last_fps') and 'perf_stats_var' in self.widgets:
+            dev_label = "GPU (CUDA)" if getattr(self.processor, 'device', '').startswith('cuda') else "CPU"
+            self.widgets['perf_stats_var'].set(f"FPS: {self.processor.last_fps:.1f}  |  {self.processor.last_latency_ms:.1f}ms  |  {dev_label}")
+
+        # Update playback timecode if video file
+        if self.video_source_var.get() == "video":
+            self.update_timecode_label()
 
         self.video_display_manager.show_frame(frame, self.line_coords, self.processor, self.logger)
         self._ui_update_pending = False
@@ -708,77 +849,152 @@ class PeopleCounterApp:
             self.widgets['status_label'].config(text=f"● {message}", fg=color)
 
 
+    def _refresh_offline_count_ui(self):
+        """Updates the SQLite offline queue label safely on the main thread."""
+        count = self.offline_manager.get_pending_count()
+        def _apply():
+            if 'offline_count_lbl' in self.widgets:
+                self.widgets['offline_count_lbl'].config(text=f"{count} cached batches in SQLite")
+        self._safe_after(_apply)
+
+    def _start_flush_thread(self, api_url):
+        """Triggers a single-flight background flush that drains batches queued mid-flight."""
+        self._pending_flush_url = (api_url or "").strip()
+        if self._active_send_thread is not None and self._active_send_thread.is_alive():
+            return
+        t = threading.Thread(target=self._flush_loop, daemon=True)
+        self._active_send_thread = t
+        t.start()
+
+    def _flush_loop(self):
+        while True:
+            api_url = (self._pending_flush_url or "").strip()
+            if not api_url:
+                break
+            with self._send_lock:
+                sent, deferred = self._flush_pending_locked(api_url)
+                remaining = self.offline_manager.get_pending_count()
+            self._refresh_offline_count_ui()
+            if deferred > 0:
+                self._safe_after(lambda r=remaining: self.update_status(f"Saved to offline cache ({r} batches queued).", is_error=True))
+                break
+            if sent > 0 and remaining == 0:
+                self._safe_after(lambda: self.update_status("Data sent to API successfully!", is_error=False))
+            if remaining == 0:
+                break
+
+    def _flush_pending_locked(self, api_url):
+        """Flushes retryable offline batches idempotently while holding self._send_lock. Returns (sent, deferred)."""
+        pending = self.offline_manager.get_pending_batches()
+        sent = 0
+        deferred = 0
+        for rec_id, old_batch, batch_key in pending:
+            headers = {
+                'Content-Type': 'application/json',
+                'X-Idempotency-Key': batch_key,
+            }
+            try:
+                res = requests.post(api_url, json=old_batch, headers=headers, timeout=15)
+                if res.status_code < 400:
+                    self.offline_manager.remove_payload(rec_id)
+                    sent += 1
+                elif 400 <= res.status_code < 500 and res.status_code not in (408, 429):
+                    self.offline_manager.increment_attempts(rec_id)
+                    self.logger.warning(f"Offline batch {rec_id} rejected with HTTP {res.status_code}: {res.text[:200]}")
+                else:
+                    self.logger.warning(f"Offline flush deferred at batch {rec_id} (HTTP {res.status_code}).")
+                    deferred += 1
+                    break
+            except Exception as ex:
+                self.logger.warning(f"Offline flush interrupted ({ex}).")
+                deferred += 1
+                break
+        return sent, deferred
+
     def _send_data_async(self, payload, api_url=None):
-        """Sends collected session data to the specified API endpoint in a background thread."""
-        if not api_url:
+        """Write-ahead persists payload to SQLite then flushes to the API endpoint idempotently."""
+        if api_url is None:
             api_url = getattr(self, 'active_api_url', '')
-        if not api_url:
-            self.logger.warning("Attempted to send data but API endpoint is not configured. Saving offline.")
+        api_url = (api_url or '').strip()
+
+        if payload:
             self.offline_manager.save_pending_payload(payload)
+            self._refresh_offline_count_ui()
+
+        if not api_url:
+            self.logger.warning("Attempted to send data but API endpoint is not configured. Saved offline.")
             self._safe_after(lambda: self.update_status("API not set. Data saved offline.", is_error=True))
             return
 
-        headers = {'Content-Type': 'application/json'}
-        self.logger.info(f"Attempting to send {len(payload)} data points to API: {api_url}")
+        self.logger.info(f"Syncing {len(payload) if payload else 0} data points to API: {api_url}")
         self._safe_after(lambda: self.update_status("Sending data to API...", is_error=False))
 
         with self._send_lock:
-            # First flush any pending offline logs
-            pending = self.offline_manager.get_pending_payloads()
-            for rec_id, old_batch in pending:
-                try:
-                    res = requests.post(api_url, json=old_batch, headers=headers, timeout=5)
-                    if res.status_code < 400:
-                        self.offline_manager.remove_payload(rec_id)
-                except Exception:
-                    break
+            sent, deferred = self._flush_pending_locked(api_url)
 
-            try:
-                response = requests.post(api_url, json=payload, headers=headers, timeout=10)
-                response.raise_for_status()
-                self.logger.info(f"Data successfully sent to API. Status Code: {response.status_code}")
-                self._safe_after(lambda: self.update_status("Data sent to API successfully!", is_error=False))
-            except Exception as e:
-                self.logger.warning(f"API request failed ({e}). Caching to offline SQLite database.")
-                self.offline_manager.save_pending_payload(payload)
-                pending_count = self.offline_manager.get_pending_count()
-                self._safe_after(lambda: self.update_status(f"Saved to offline cache ({pending_count} batches queued).", is_error=True))
+        pending_count = self.offline_manager.get_pending_count()
+        self._refresh_offline_count_ui()
+        if deferred == 0 and pending_count == 0:
+            self.logger.info(f"Data successfully synced to API ({sent} batch(es)).")
+            self._safe_after(lambda: self.update_status("Data sent to API successfully!", is_error=False))
+        else:
+            self._safe_after(lambda: self.update_status(f"Saved to offline cache ({pending_count} batches queued).", is_error=True))
 
-    def _flush_offline_cache(self):
+    def _flush_offline_cache(self, api_url=None):
         """Flushes queued offline records to the API server."""
-        api_url = self.api_endpoint_var.get().strip()
+        if api_url is None:
+            api_url = getattr(self, 'active_api_url', '').strip()
+        else:
+            api_url = api_url.strip()
         if not api_url:
             return
-        headers = {'Content-Type': 'application/json'}
         with self._send_lock:
-            pending = self.offline_manager.get_pending_payloads()
-            for rec_id, old_batch in pending:
-                try:
-                    res = requests.post(api_url, json=old_batch, headers=headers, timeout=5)
-                    if res.status_code < 400:
-                        self.offline_manager.remove_payload(rec_id)
-                except Exception:
-                    break
+            sent, deferred = self._flush_pending_locked(api_url)
+        pending_count = self.offline_manager.get_pending_count()
+        self._refresh_offline_count_ui()
+        if sent > 0 and deferred == 0:
+            self._safe_after(lambda: self.update_status("Data sent to API successfully!", is_error=False))
+        elif deferred > 0:
+            self._safe_after(lambda: self.update_status(f"Saved to offline cache ({pending_count} batches queued).", is_error=True))
 
     def send_data_to_api(self):
         """Sends collected session data to the specified API endpoint."""
         with self._log_lock:
             data = list(self.log_data)
+            self.log_data.clear()
         if not data:
             self.logger.info("No log data to send to API for this session.")
             self.update_status("No data to send to API.", is_error=False)
             return
         api_url = self.api_endpoint_var.get()
-        threading.Thread(target=self._send_data_async, args=(data, api_url), daemon=True).start()
+        t = threading.Thread(target=self._send_data_async, args=(data, api_url), daemon=True)
+        self._active_send_thread = t
+        t.start()
 
     def on_closing(self):
-        # Update settings with current UI values
-        self.settings_manager.update_setting("api_endpoint", self.api_endpoint_var.get())
-        self.settings_manager.update_setting("conf_threshold", float(self.conf_var.get()))
-        self.settings_manager.update_setting("model_name", self.model_var.get())
-        self.settings_manager.update_setting("tracker_type", self.tracker_var.get())
-        
+        if self._resize_after_id is not None:
+            try:
+                self.root.after_cancel(self._resize_after_id)
+            except Exception:
+                pass
+            self._resize_after_id = None
+
+        # Update settings in memory and persist once
+        self.settings_manager.update_setting("api_endpoint", self.api_endpoint_var.get(), save=False)
+        self.settings_manager.update_setting("conf_threshold", float(self.conf_var.get()), save=False)
+        self.settings_manager.update_setting("model_name", self.model_var.get(), save=False)
+        self.settings_manager.update_setting("tracker_type", self.tracker_var.get(), save=False)
         self.settings_manager.save_settings(self.settings_manager.settings)
+
         if self.running:
-            self.stop_processing_logic()
+            self.stop_processing_logic(reload_preview=False)
+        elif self.cap:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+            self.cap = None
+        if self._active_send_thread is not None and self._active_send_thread.is_alive():
+            self._active_send_thread.join(timeout=1.5)
+        self.video_playback_controls.release()
         self.root.destroy()

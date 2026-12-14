@@ -3,8 +3,9 @@ from PIL import Image, ImageTk
 import numpy as np
 
 class VideoDisplayManager:
-    def __init__(self, video_label):
+    def __init__(self, video_label, on_resize=None):
         self.video_label = video_label
+        self.on_resize = on_resize
         self.original_frame_width = None
         self.original_frame_height = None
         self.displayed_frame_width = None
@@ -24,10 +25,14 @@ class VideoDisplayManager:
         Updates displayed_frame_width and height based on the label's current size.
         This is crucial for correct click-to-coordinate mapping.
         """
+        changed = (
+            self.displayed_frame_width != event.width
+            or self.displayed_frame_height != event.height
+        )
         self.displayed_frame_width = event.width
         self.displayed_frame_height = event.height
-        # A full redraw might be needed here if the video is static or paused
-        # but for a continuously updating video_loop, this just updates the dimensions.
+        if changed and callable(self.on_resize):
+            self.on_resize()
 
     def get_displayed_dimensions(self):
         """Returns the current dimensions of the area the image is displayed in."""
@@ -54,6 +59,7 @@ class VideoDisplayManager:
             if logger: logger.warning("Attempted to show an empty or invalid frame.")
             return
 
+        frame = frame.copy()
         h_orig, w_orig, _ = frame.shape
         if self.original_frame_height != h_orig or self.original_frame_width != w_orig:
             self.original_frame_height = h_orig

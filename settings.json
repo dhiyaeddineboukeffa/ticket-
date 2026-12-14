@@ -1,13 +1,17 @@
 {
     "line_coords": [
         [
-            151,
-            71
+            316,
+            28
         ],
         [
-            165,
-            453
+            322,
+            450
         ]
+    ],
+    "line_frame_size": [
+        640,
+        480
     ],
     "direction_swapped": false,
     "api_endpoint": "https://ticket-website-client.vercel.app/api/transaction/Passenger",
@@ -15,7 +19,7 @@
     "video_path": "background video - people - walking -.mp4",
     "ip_url": "",
     "webcam_index": 0,
-    "conf_threshold": 0.45,
-    "model_name": "yolov8n.pt",
-    "tracker_type": "bytetrack.yaml"
+    "conf_threshold": 0.55,
+    "model_name": "yolov8s.pt",
+    "tracker_type": "botsort_reid.yaml"
 }

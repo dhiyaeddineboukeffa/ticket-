@@ -39,10 +39,13 @@ class EventHandlers:
                 self.app.widgets['play_pause_btn'].config(state='disabled')
                 self.app.widgets['seek_slider'].config(state='disabled')
 
-        # Load live preview for video or webcam
+        # Load live preview for video or webcam (skip initial webcam load while async discovery is running)
         if not self.app.running and self.app.video_display_manager is not None:
-            if source in ("video", "webcam"):
+            if source == "video":
                 self.app.load_first_frame()
+            elif source == "webcam":
+                if not getattr(self.app, '_initializing', False):
+                    self.app.load_first_frame()
             elif source == "ipcam":
                 if self.app.ip_url_var.get().strip():
                     self.app.load_first_frame()
@@ -72,9 +75,7 @@ class EventHandlers:
 
     def refresh_webcam(self):
         """Re-scans available webcams and refreshes the preview."""
-        self.app.update_webcam_list()
-        if not self.app.running and self.app.video_source_var.get() == "webcam":
-            self.app.load_first_frame()
+        self.app.update_webcam_list(on_complete=self.app._load_webcam_preview_if_idle)
 
 
     def start_drawing(self):
@@ -216,6 +217,9 @@ class EventHandlers:
             self.app.refresh_preview()
             self.app.logger.info(f"Line end point set: {scaled_point}. Line coords: {self.app.line_coords}")
             self.app.update_status("Counting line set. Ready to analyze.")
+            self.app.settings_manager.update_setting(
+                "line_frame_size", [original_frame_width, original_frame_height], save=False
+            )
             self.app.settings_manager.update_setting("line_coords", self.app.line_coords) # Save line coords
 
     def switch_direction(self):
@@ -303,25 +307,25 @@ class EventHandlers:
             messagebox.showinfo("Offline Queue", "Offline queue is empty. All logs are up to date.")
             return
 
+        api_url = self.app.api_endpoint_var.get().strip()
+        if not api_url:
+            messagebox.showwarning("No API URL", "Please enter an API Endpoint URL before syncing.")
+            return
+
         if 'offline_count_lbl' in self.app.widgets:
             self.app.widgets['offline_count_lbl'].config(text="Syncing records...")
 
         def _sync_worker():
-            self.app._flush_offline_cache()
+            self.app._flush_offline_cache(api_url=api_url)
             new_count = self.app.offline_manager.get_pending_count()
             def _update():
                 if 'offline_count_lbl' in self.app.widgets:
-                    self.app.widgets['offline_count_lbl'].config(text=f"{new_count} records pending")
-                self.app.update_status(f"Sync complete. {new_count} records remaining.")
-            self.app.root.after(0, _update)
+                    self.app.widgets['offline_count_lbl'].config(text=f"{new_count} cached batches in SQLite")
+                self.app.update_status(f"Sync complete. {new_count} batches remaining.")
+            self.app._safe_after(_update)
 
         import threading
         threading.Thread(target=_sync_worker, daemon=True).start()
-        # Redraw the frame to show the new arrow direction
-        if not self.app.running and self.app.cap: # Only reload first frame if not actively processing and a cap exists
-            self.app.load_first_frame()
-        elif self.app.running: # If running, the video_loop will update the frame
-            pass # No explicit action needed as frame will be redrawn by loop
 
 
     def toggle_playback(self):
@@ -351,7 +355,9 @@ class EventHandlers:
                 self.app.logger.debug(f"Seeked to frame: {frame_number}")
                 ret, frame = self.app.video_playback_controls.get_frame() # Get the frame at new position (will be paused)
                 if ret:
+                    self.app.last_preview_frame = frame.copy()
                     self.app.video_display_manager.show_frame(frame, self.app.line_coords, self.app.processor, self.app.logger)
+                    self.app.update_timecode_label()
                     self.app.update_status(f"Seeked to frame {frame_number}.")
                 else:
                     self.app.update_status("Failed to display seeked frame.", is_error=True)

@@ -71,7 +71,7 @@ def build_left_control_panel(parent_frame, video_source_var, video_path_var,
 
     file_row = ttk.Frame(source_frame)
     file_row.pack(fill='x', padx=8, pady=2)
-    widgets['file_button'] = ttk.Button(file_row, text="📁 Choose File...", command=callbacks['select_file'], style="Primary.TButton")
+    widgets['file_button'] = ttk.Button(file_row, text="📁 Choose File...", command=callbacks['select_file'], style="Primary.TButton", takefocus=False)
     widgets['file_button'].pack(fill='x')
 
     # Truncated compact file label
@@ -106,7 +106,7 @@ def build_left_control_panel(parent_frame, video_source_var, video_path_var,
     widgets['refresh_cam_btn'] = ttk.Button(
         cam_row, text="🔄", width=3,
         command=callbacks.get('refresh_webcam', lambda: None),
-        style="Secondary.TButton"
+        style="Secondary.TButton", takefocus=False
     )
     widgets['refresh_cam_btn'].pack(side='right')
 
@@ -125,13 +125,13 @@ def build_left_control_panel(parent_frame, video_source_var, video_path_var,
 
     line_btn_row1 = ttk.Frame(line_frame)
     line_btn_row1.pack(fill='x', padx=8, pady=3)
-    widgets['draw_line_btn'] = ttk.Button(line_btn_row1, text="✏ Draw New Line", command=callbacks['start_drawing'], style="Primary.TButton")
+    widgets['draw_line_btn'] = ttk.Button(line_btn_row1, text="✏ Draw New Line", command=callbacks['start_drawing'], style="Primary.TButton", takefocus=False)
     widgets['draw_line_btn'].pack(side='left', fill='x', expand=True, padx=(0, 2))
 
     widgets['cancel_draw_btn'] = ttk.Button(
         line_btn_row1, text="✕ Cancel",
         command=callbacks.get('cancel_drawing', lambda: None),
-        state='disabled', style="Secondary.TButton"
+        state='disabled', style="Secondary.TButton", takefocus=False
     )
     widgets['cancel_draw_btn'].pack(side='right', fill='x', expand=False, padx=(2, 0))
 
@@ -139,14 +139,14 @@ def build_left_control_panel(parent_frame, video_source_var, video_path_var,
     line_btn_row2.pack(fill='x', padx=8, pady=3)
     widgets['switch_dir_btn'] = ttk.Button(
         line_btn_row2, text="⇄ Flip Direction",
-        command=callbacks['switch_direction'], style="Secondary.TButton"
+        command=callbacks['switch_direction'], style="Secondary.TButton", takefocus=False
     )
     widgets['switch_dir_btn'].pack(side='left', fill='x', expand=True, padx=(0, 2))
 
     widgets['clear_line_btn'] = ttk.Button(
         line_btn_row2, text="🗑 Clear Line",
         command=callbacks.get('clear_line', lambda: None),
-        style="Secondary.TButton"
+        style="Secondary.TButton", takefocus=False
     )
     widgets['clear_line_btn'].pack(side='right', fill='x', expand=True, padx=(2, 0))
 
@@ -167,13 +167,13 @@ def build_left_control_panel(parent_frame, video_source_var, video_path_var,
     run_row1.pack(fill='x', padx=8, pady=4)
     widgets['start_btn'] = ttk.Button(
         run_row1, text="▶ START ANALYSIS",
-        command=callbacks['start_processing'], style="Start.TButton"
+        command=callbacks['start_processing'], style="Start.TButton", takefocus=False
     )
     widgets['start_btn'].pack(side='left', fill='x', expand=True, padx=(0, 3))
 
     widgets['stop_btn'] = ttk.Button(
         run_row1, text="⏹ STOP",
-        command=callbacks['stop_processing'], state='disabled', style="Stop.TButton"
+        command=callbacks['stop_processing'], state='disabled', style="Stop.TButton", takefocus=False
     )
     widgets['stop_btn'].pack(side='right', fill='x', expand=True, padx=(3, 0))
 
@@ -182,7 +182,7 @@ def build_left_control_panel(parent_frame, video_source_var, video_path_var,
     widgets['reset_counts_btn'] = ttk.Button(
         run_row2, text="↺ Reset Counters",
         command=callbacks.get('reset_counts', lambda: None),
-        style="Secondary.TButton"
+        style="Secondary.TButton", takefocus=False
     )
     widgets['reset_counts_btn'].pack(fill='x')
 
@@ -277,7 +277,7 @@ def build_right_video_panel(parent_frame, callbacks):
     widgets['step_back_btn'] = ttk.Button(
         playback_frame, text="⏪ -5s",
         command=lambda: callbacks.get('step_video_seconds', lambda s: None)(-5),
-        style="Secondary.TButton", width=6
+        style="Secondary.TButton", width=6, takefocus=False
     )
     widgets['step_back_btn'].pack(side='left', padx=2)
 
@@ -285,7 +285,7 @@ def build_right_video_panel(parent_frame, callbacks):
     widgets['play_pause_btn'] = ttk.Button(
         playback_frame, text="▶ Play",
         command=callbacks['toggle_playback'],
-        style="Primary.TButton", width=8, state='disabled'
+        style="Primary.TButton", width=8, state='disabled', takefocus=False
     )
     widgets['play_pause_btn'].pack(side='left', padx=4)
 
@@ -293,7 +293,7 @@ def build_right_video_panel(parent_frame, callbacks):
     widgets['step_fwd_btn'] = ttk.Button(
         playback_frame, text="⏩ +5s",
         command=lambda: callbacks.get('step_video_seconds', lambda s: None)(5),
-        style="Secondary.TButton", width=6
+        style="Secondary.TButton", width=6, takefocus=False
     )
     widgets['step_fwd_btn'].pack(side='left', padx=2)
 
@@ -336,8 +336,9 @@ def build_status_and_progress_bar(parent_root):
     )
     widgets['status_label'].pack(side='left')
 
-    hw_tag = "CUDA GPU: NVIDIA GTX 1070" if torch.cuda.is_available() else "Mode: CPU"
-    tag_color = "#10B981" if torch.cuda.is_available() else "#94A3B8"
+    is_cuda = torch.cuda.is_available()
+    hw_tag = f"CUDA GPU: {torch.cuda.get_device_name(0)}" if is_cuda else "Mode: CPU"
+    tag_color = "#10B981" if is_cuda else "#94A3B8"
     widgets['hw_tag_label'] = tk.Label(
         status_row, text=hw_tag, anchor='e',
         font=("Consolas", 9, "bold"), fg=tag_color, bg="#0F172A"
@@ -360,11 +361,17 @@ def build_settings_tab_content(parent_frame, api_endpoint_var, conf_var=None, mo
     ai_frame = ttk.LabelFrame(container, text=" AI Model & Tracking Configuration ")
     ai_frame.pack(fill='x', expand=False, pady=(0, 12))
 
-    # Model Selection
+    # Model Selection (only offer locally available weights, plus currently configured one)
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    local_models = sorted([f for f in os.listdir(base_dir) if f.endswith(".pt")])
+    if model_var and model_var.get() and model_var.get() not in local_models:
+        local_models.insert(0, model_var.get())
+    if not local_models:
+        local_models = ["yolov8n.pt"]
     ttk.Label(ai_frame, text="YOLOv8 Model Weight:").grid(row=0, column=0, sticky='w', padx=12, pady=8)
     model_cb = ttk.Combobox(
         ai_frame, textvariable=model_var,
-        values=["yolov8n.pt", "yolov8s.pt", "yolov8m.pt"], state='readonly', width=18
+        values=local_models, state='readonly', width=18
     )
     model_cb.grid(row=0, column=1, sticky='w', padx=12, pady=8)
     if callbacks and 'on_model_change' in callbacks:
@@ -375,7 +382,8 @@ def build_settings_tab_content(parent_frame, api_endpoint_var, conf_var=None, mo
     ttk.Label(ai_frame, text="Tracking Engine:").grid(row=1, column=0, sticky='w', padx=12, pady=8)
     tracker_cb = ttk.Combobox(
         ai_frame, textvariable=tracker_var,
-        values=["bytetrack.yaml", "botsort.yaml"], state='readonly', width=18
+        values=["bytetrack_people.yaml", "botsort_reid.yaml", "bytetrack.yaml", "botsort.yaml"],
+        state='readonly', width=22
     )
     tracker_cb.grid(row=1, column=1, sticky='w', padx=12, pady=8)
     if callbacks and 'on_tracker_change' in callbacks:
@@ -417,7 +425,7 @@ def build_settings_tab_content(parent_frame, api_endpoint_var, conf_var=None, mo
     widgets['reset_conf_btn'] = ttk.Button(
         hint_row, text="↺ Reset (45%)",
         command=_reset_default_conf,
-        style="Secondary.TButton"
+        style="Secondary.TButton", takefocus=False
     )
     widgets['reset_conf_btn'].pack(side='left', padx=(10, 0))
 
@@ -458,7 +466,7 @@ def build_settings_tab_content(parent_frame, api_endpoint_var, conf_var=None, mo
     widgets['test_api_btn'] = ttk.Button(
         test_btn_frame, text="⚡ Test Connection",
         command=callbacks.get('test_api_connection', lambda: None),
-        style="Primary.TButton"
+        style="Primary.TButton", takefocus=False
     )
     widgets['test_api_btn'].pack(side='left', padx=(0, 10))
 
@@ -482,14 +490,14 @@ def build_settings_tab_content(parent_frame, api_endpoint_var, conf_var=None, mo
     widgets['sync_offline_btn'] = ttk.Button(
         queue_row, text="↻ Sync Now",
         command=callbacks.get('sync_offline_cache', lambda: None),
-        style="Secondary.TButton"
+        style="Secondary.TButton", takefocus=False
     )
     widgets['sync_offline_btn'].pack(side='left', padx=4)
 
     widgets['export_csv_btn'] = ttk.Button(
         queue_row, text="📥 Export to CSV",
         command=callbacks.get('export_offline_csv', lambda: None),
-        style="Secondary.TButton"
+        style="Secondary.TButton", takefocus=False
     )
     widgets['export_csv_btn'].pack(side='left', padx=4)
 
